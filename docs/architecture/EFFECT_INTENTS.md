@@ -331,7 +331,8 @@ or rewrite history. A reviewed rotation procedure must preserve the same
 identity, immutable history and authenticated latestness. History-key rotation
 and release from quarantine remain unsupported. The proposed
 [credential rotation and quarantine protocol](EFFECT_AUTHORITY_OPERATIONS.md)
-tracks the remaining implementation and deployment evidence in #248. Administrative restore of an older authority snapshot
+tracks the remaining implementation and deployment evidence
+in #248. Administrative restore of an older authority snapshot
 is prohibited; if independently authenticated latestness cannot be proven,
 retire the register without replacement or epoch rotation.
 

@@ -64,6 +64,7 @@ With Gradle 9.8.2 and JDK 21 installed:
 - [Host-owned atomic session checkpoints (#103)](docs/architecture/SESSION_CHECKPOINTS.md)
 - [Fenced admission and recovery boundaries (#104)](docs/architecture/FENCED_RESUME.md)
 - [Effect recovery contracts, authenticated journal and standalone independent authority (#105)](docs/architecture/EFFECT_INTENTS.md)
+- [Independent authority credential operations and qualification witness (#248)](docs/architecture/EFFECT_AUTHORITY_OPERATIONS.md)
 - [Trusted durable created-to-accepted handoff (#104, opt-in)](docs/architecture/DURABLE_CREATED_ACCEPTED_HANDOFF.md)
 - [First executable CLI session](docs/architecture/FIRST_SESSION.md)
 - [Native Task Manager and local scheduling](docs/architecture/TASK_MANAGER.md)

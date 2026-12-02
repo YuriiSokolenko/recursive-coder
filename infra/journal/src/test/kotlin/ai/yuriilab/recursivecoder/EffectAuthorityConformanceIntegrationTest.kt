@@ -424,7 +424,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
     fun transportCredentialCutoverPreservesHistoryAndRejectsStaleClients() {
         provision()
         val old = client()
-        val fresh = client(wrongKey = true)
+        val fresh = rotatedClient()
         val next = started()
         val last = terminal(next)
         assertTrue(EffectAuthorityPolicy.acknowledges(old.bootstrap(genesis), genesis))
@@ -485,7 +485,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         assertEquals(EffectAuthorityPublication.Uncertain, result)
         val before = historyFiles().map { Files.readAllBytes(it) }
         replaceTransportKey(8)
-        val fresh = client(wrongKey = true)
+        val fresh = rotatedClient()
         assertEquals(EffectAuthorityRead.Unavailable, fresh.read(register))
         assertEquals(EffectAuthorityPublication.Unavailable, fresh.bootstrap(genesis))
         assertEquals(EffectAuthorityPublication.Unavailable, fresh.compareAndSet(genesis, next))
@@ -505,7 +505,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         assertEquals(EffectAuthorityPublication.Uncertain, result)
         val before = historyFiles().map { Files.readAllBytes(it) }
         replaceTransportKey(8)
-        assertEquals(EffectAuthorityRead.Authenticated(next), client(wrongKey = true).read(register))
+        assertEquals(EffectAuthorityRead.Authenticated(next), rotatedClient().read(register))
         assertEquals(EffectAuthorityPublicationDisposition.QUARANTINED,
             EffectAuthorityPolicy.disposition(result, next))
         historyFiles().zip(before).forEach { (path, bytes) ->
@@ -525,7 +525,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         assertEquals(EffectAuthorityPublication.Unauthenticated, client().bootstrap(genesis))
         assertEquals(EffectAuthorityPublication.Unauthenticated, client().compareAndSet(next, terminal(next)))
         replaceTransportKey(8)
-        assertEquals(EffectAuthorityRead.Unauthenticated, client(wrongKey = true).read(register))
+        assertEquals(EffectAuthorityRead.Unauthenticated, rotatedClient().read(register))
         historyFiles().zip(before).forEach { (path, bytes) ->
             assertContentEquals(bytes, Files.readAllBytes(path))
         }
@@ -555,7 +555,14 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
 
     override fun client(fault: String, register: EffectAuthorityRegister, wrongKey: Boolean,
                         timeout: Duration): HostEffectAntiRollbackAuthority =
-        SshEffectAntiRollbackAuthority(register, ByteArray(32) { if (wrongKey) 8 else 7 },
+        clientWithTransportKey(if (wrongKey) 8 else 7, fault, register, timeout)
+
+    private fun rotatedClient(): HostEffectAntiRollbackAuthority =
+        clientWithTransportKey(8, "none", register, Duration.ofSeconds(20))
+
+    private fun clientWithTransportKey(key: Byte, fault: String, register: EffectAuthorityRegister,
+                                       timeout: Duration): HostEffectAntiRollbackAuthority =
+        SshEffectAntiRollbackAuthority(register, ByteArray(32) { key },
             listOf(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
                 checkNotNull(System.getProperty("recursivecoder.fork.classpath")),
                 AuthorityProcessFixture::class.java.name, directory.toString(), fault), timeout)

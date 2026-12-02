@@ -2,10 +2,13 @@ package ai.yuriilab.recursivecoder
 
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.APPEND
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardOpenOption.WRITE
 import java.security.PrivateKey
 import java.security.PublicKey
@@ -19,9 +22,52 @@ import java.util.HexFormat
  * The witness operator must independently collect the physical images while
  * publishers are excluded. A signed record is not proof of that exclusion.
  */
-internal enum class AuthorityOperationsPhase {
-    ACTIVE, FROZEN, PREPARED, CUTOVER, VERIFIED, QUARANTINED, RETIRED
+internal enum class AuthorityOperationsPhase(val wireValue: String) {
+    ACTIVE("ACTIVE"), FROZEN("FROZEN"), PREPARED("PREPARED"), CUTOVER("CUTOVER"),
+    VERIFIED("VERIFIED"), QUARANTINED("QUARANTINED"), RETIRED("RETIRED");
+
+    companion object {
+        fun decode(value: String) = entries.singleOrNull { it.wireValue == value }
+    }
 }
+
+internal enum class AuthorityOperationsDenial(val code: String) {
+    INVALID_RECORD("WITNESS_INVALID_RECORD"),
+    STALE_CAS("WITNESS_STALE_CAS"),
+    INVALID_TRANSITION("WITNESS_INVALID_TRANSITION"),
+    CREDENTIAL_REUSE("WITNESS_CREDENTIAL_REUSE"),
+    KEY_REUSE("WITNESS_KEY_REUSE"),
+    IMAGE_MISMATCH("WITNESS_IMAGE_MISMATCH"),
+    HISTORY_AUTHENTICATION("WITNESS_HISTORY_AUTHENTICATION"),
+    CAPACITY("WITNESS_CAPACITY"),
+    CORRUPT_LOG("WITNESS_CORRUPT_LOG"),
+    UNSAFE_STORAGE("WITNESS_UNSAFE_STORAGE"),
+    STORAGE_UNAVAILABLE("WITNESS_STORAGE_UNAVAILABLE"),
+    STORAGE_BUSY("WITNESS_STORAGE_BUSY"),
+    SIGNER_MISMATCH("WITNESS_SIGNER_MISMATCH"),
+    PUBLICATION_UNCERTAIN("WITNESS_PUBLICATION_UNCERTAIN")
+}
+
+internal class AuthorityOperationsDenied(val denial: AuthorityOperationsDenial) :
+    IllegalStateException(denial.code)
+
+private fun demand(code: AuthorityOperationsDenial, condition: Boolean) {
+    if (!condition) throw AuthorityOperationsDenied(code)
+}
+
+private inline fun <T> guarded(code: AuthorityOperationsDenial, action: () -> T): T = try {
+    action()
+} catch (failure: AuthorityOperationsDenied) {
+    throw failure
+} catch (_: Exception) {
+    throw AuthorityOperationsDenied(code)
+}
+
+private const val WITNESS_DOMAIN = "recursive-coder/authority-operations-witness/v1"
+private const val WITNESS_SIGNATURE = "Ed25519"
+// A second descriptor for a POSIX-locked inode in the same JVM can release
+// its lock on close. Serialize all witness opens in this JVM as well.
+private val witnessJvmMonitor = Any()
 
 internal data class AuthorityCredentialIds(
     val sshClient: String, val sshHost: String, val transport: String, val history: String
@@ -46,8 +92,8 @@ internal data class AuthorityOperationsRecord(
     val evidenceSha256: String
 ) {
     fun canonical(register: EffectAuthorityRegister): String = listOf(
-        "recursive-coder/authority-operations-witness/v1", AuthorityWire.identity(register),
-        generation.toString(), predecessor, phase.name, credentials.values().joinToString(","),
+        WITNESS_DOMAIN, AuthorityWire.identity(register),
+        generation.toString(), predecessor, phase.wireValue, credentials.values().joinToString(","),
         markerSha256, segments.joinToString(",") { it.token() }, rootVersion.toString(),
         rootSha256, historyKeyProof, evidenceSha256
     ).joinToString("\n")
@@ -78,9 +124,10 @@ internal object AuthorityOperationsHistory {
             byteArrayOf(10)
 
     private fun lines(bytes: ByteArray): List<String> {
-        require(bytes.size in 1..AuthorityWire.LIMIT && bytes.all { it.toInt() in 0..127 })
+        demand(AuthorityOperationsDenial.CAPACITY, bytes.size <= AuthorityWire.LIMIT)
+        demand(AuthorityOperationsDenial.IMAGE_MISMATCH, bytes.isNotEmpty() && bytes.all { it.toInt() in 0..127 })
         val lines = bytes.toString(Charsets.US_ASCII).split('\n')
-        require(lines.last().isEmpty() && lines.size >= 2)
+        demand(AuthorityOperationsDenial.IMAGE_MISMATCH, lines.last().isEmpty() && lines.size >= 2)
         return lines.dropLast(1)
     }
 
@@ -88,9 +135,9 @@ internal object AuthorityOperationsHistory {
     // must already be pinned by the independently authenticated witness.
     private fun sealedPayload(line: String): String {
         val fields = line.split('.')
-        require(fields.size == 2 && isDigest(fields[1]))
-        val bytes = Base64.getDecoder().decode(fields[0])
-        require(Base64.getEncoder().encodeToString(bytes) == fields[0] &&
+        demand(AuthorityOperationsDenial.HISTORY_AUTHENTICATION, fields.size == 2 && isDigest(fields[1]))
+        val bytes = guarded(AuthorityOperationsDenial.HISTORY_AUTHENTICATION) { Base64.getDecoder().decode(fields[0]) }
+        demand(AuthorityOperationsDenial.HISTORY_AUTHENTICATION, Base64.getEncoder().encodeToString(bytes) == fields[0] &&
             bytes.all { it.toInt() in 0..127 })
         return bytes.toString(Charsets.US_ASCII)
     }
@@ -100,30 +147,34 @@ internal object AuthorityOperationsHistory {
 
     fun measure(register: EffectAuthorityRegister, previous: AuthorityOperationsRecord?,
                 activeCredential: String, key: ByteArray, image: AuthorityHistoryImage,
-                newSegment: Boolean): Measurement {
+                newSegment: Boolean): Measurement = guarded(AuthorityOperationsDenial.IMAGE_MISMATCH) {
+        demand(AuthorityOperationsDenial.HISTORY_AUTHENTICATION, key.size == 32 && isDigest(activeCredential))
         val activeKey = key.copyOf()
-        require(activeKey.size == 32 && isDigest(activeCredential))
         val keyProof = AuthorityWire.hash(AuthorityWire.pack(activeKey, KEY_PROOF, AuthorityWire.identity(register)))
         val priorPins = previous?.segments.orEmpty()
         val count = if (previous == null) 1 else priorPins.size + if (newSegment) 1 else 0
-        require(count in 1..MAX_SEGMENTS && image.segments.size == count)
+        demand(AuthorityOperationsDenial.CAPACITY, count in 1..MAX_SEGMENTS)
+        demand(AuthorityOperationsDenial.IMAGE_MISMATCH, image.segments.size == count)
+        demand(AuthorityOperationsDenial.CAPACITY, image.marker.size <= AuthorityWire.LIMIT &&
+            image.segments.sumOf { it.primary.size.toLong() } <= AuthorityWire.LIMIT &&
+            image.segments.sumOf { it.mirror.size.toLong() } <= AuthorityWire.LIMIT)
         val marker = image.marker.copyOf()
         val markerDigest = AuthorityWire.hash(marker)
-        if (previous != null) require(previous.markerSha256 == markerDigest)
+        if (previous != null) demand(AuthorityOperationsDenial.IMAGE_MISMATCH, previous.markerSha256 == markerDigest)
         val roots = mutableListOf<EffectAuthorityRoot>()
         val pins = mutableListOf<AuthoritySegmentPin>()
         for ((index, pair) in image.segments.withIndex()) {
             val bytes = pair.primary.copyOf()
-            require(bytes.contentEquals(pair.mirror.copyOf()))
+            demand(AuthorityOperationsDenial.IMAGE_MISMATCH, bytes.contentEquals(pair.mirror.copyOf()))
             val parts = lines(bytes)
             val active = index == count - 1
             val prior = priorPins.getOrNull(index)
             val credential = if (active) activeCredential else checkNotNull(prior).credentialId
             val pin = AuthoritySegmentPin(credential, bytes.size, AuthorityWire.hash(bytes))
             if (prior != null) {
-                require(prior.credentialId == credential && bytes.size >= prior.length)
-                require(AuthorityWire.hash(bytes.copyOf(prior.length)) == prior.sha256)
-                if (!active) require(pin == prior)
+                demand(AuthorityOperationsDenial.IMAGE_MISMATCH, prior.credentialId == credential && bytes.size >= prior.length)
+                demand(AuthorityOperationsDenial.IMAGE_MISMATCH, AuthorityWire.hash(bytes.copyOf(prior.length)) == prior.sha256)
+                if (!active) demand(AuthorityOperationsDenial.IMAGE_MISMATCH, pin == prior)
             }
             val headerDomain = if (index == 0) AuthorityWire.PROVISION else SEGMENT
             val header = if (index == 0) AuthorityWire.identity(register) else headerValue(
@@ -132,23 +183,26 @@ internal object AuthorityOperationsHistory {
             fun payload(line: String, domain: String): String {
                 if (!active) return sealedPayload(line)
                 val packet = line.toByteArray(Charsets.US_ASCII)
-                val value = checkNotNull(AuthorityWire.unpack(activeKey, domain, packet))
-                require(AuthorityWire.pack(activeKey, domain, value).contentEquals(packet))
+                val value = AuthorityWire.unpack(activeKey, domain, packet)
+                    ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.HISTORY_AUTHENTICATION)
+                demand(AuthorityOperationsDenial.HISTORY_AUTHENTICATION,
+                    AuthorityWire.pack(activeKey, domain, value).contentEquals(packet))
                 return value
             }
-            require(payload(parts.first(), headerDomain) == header)
+            demand(AuthorityOperationsDenial.IMAGE_MISMATCH, payload(parts.first(), headerDomain) == header)
             if (index == 0) {
-                require(marker.contentEquals((parts.first() + "\n").toByteArray(Charsets.US_ASCII)))
+                demand(AuthorityOperationsDenial.IMAGE_MISMATCH, marker.contentEquals((parts.first() + "\n").toByteArray(Charsets.US_ASCII)))
             }
             for (line in parts.drop(1)) {
-                roots.add(checkNotNull(AuthorityWire.decode(payload(line, AuthorityWire.RECORD))))
+                roots.add(AuthorityWire.decode(payload(line, AuthorityWire.RECORD))
+                    ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.IMAGE_MISMATCH))
             }
             // Each individual segment is bounded; cap the aggregate too.
-            require(pins.sumOf { it.length.toLong() } + bytes.size <= AuthorityWire.LIMIT)
+            demand(AuthorityOperationsDenial.CAPACITY, pins.sumOf { it.length.toLong() } + bytes.size <= AuthorityWire.LIMIT)
             pins.add(pin)
         }
-        require(roots.isEmpty() || AuthorityWire.validHistory(roots, register))
-        return Measurement(markerDigest, pins.toList(), roots.size.toLong(),
+        demand(AuthorityOperationsDenial.IMAGE_MISMATCH, roots.isEmpty() || AuthorityWire.validHistory(roots, register))
+        Measurement(markerDigest, pins.toList(), roots.size.toLong(),
             roots.lastOrNull()?.let { checkNotNull(EffectAuthorityPolicy.digest(it)) } ?: AuthorityWire.ABSENT,
             keyProof)
     }
@@ -172,21 +226,29 @@ internal class AuthorityOperationsWitness(
     private val requireAppendOnly: Boolean = true
 ) {
     init {
-        require(listOf(register.hostId, register.sessionId, register.registerId)
+        demand(AuthorityOperationsDenial.INVALID_RECORD, listOf(register.hostId, register.sessionId, register.registerId)
             .all(ToolAuthorizationPolicy::validHostIdentifier) &&
             AuthorityOperationsHistory.isDigest(register.epoch))
     }
 
-    private fun storage() {
-        require(Files.isRegularFile(log, NOFOLLOW_LINKS) && Files.isRegularFile(mutex, NOFOLLOW_LINKS))
-        require(!Files.isSameFile(log, mutex))
+    private fun fileKey(path: Path): Any {
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: java.nio.file.NoSuchFileException) {
+            throw AuthorityOperationsDenied(AuthorityOperationsDenial.UNSAFE_STORAGE)
+        }
+        demand(AuthorityOperationsDenial.UNSAFE_STORAGE, attributes.isRegularFile && attributes.fileKey() != null)
+        return checkNotNull(attributes.fileKey())
+    }
+
+    // Protected parent directories are a deployment prerequisite. Recheck
+    // the path identity around each open and use; never reopen the mutex.
+    private fun verifyStorage(logKey: Any, mutexKey: Any) {
+        demand(AuthorityOperationsDenial.UNSAFE_STORAGE,
+            fileKey(log) == logKey && fileKey(mutex) == mutexKey && logKey != mutexKey)
         if (requireAppendOnly) {
-            val process = ProcessBuilder("/usr/bin/lsattr", "-d", "--", log.toString())
-                .redirectError(ProcessBuilder.Redirect.DISCARD).start()
-            try {
-                val flags = process.inputStream.use { it.bufferedReader().readLine() }
-                require(process.waitFor() == 0 && AuthorityWire.appendOnlyFlags(flags))
-            } finally { process.destroyForcibly() }
+            demand(AuthorityOperationsDenial.UNSAFE_STORAGE, AuthorityWire.appendOnly(log))
+            demand(AuthorityOperationsDenial.UNSAFE_STORAGE, fileKey(log) == logKey && fileKey(mutex) == mutexKey)
         }
     }
 
@@ -200,7 +262,7 @@ internal class AuthorityOperationsWitness(
             require(p.size == 3)
             AuthoritySegmentPin(p[0], p[1].toInt(), p[2])
         }
-        val record = AuthorityOperationsRecord(f[2].toLong(), f[3], AuthorityOperationsPhase.valueOf(f[4]),
+        val record = AuthorityOperationsRecord(f[2].toLong(), f[3], checkNotNull(AuthorityOperationsPhase.decode(f[4])),
             AuthorityCredentialIds(c[0], c[1], c[2], c[3]), f[6], pins, f[8].toLong(), f[9], f[10], f[11])
         require(record.canonical(register) == text)
         require(record.credentials.values().all(AuthorityOperationsHistory::isDigest) &&
@@ -224,7 +286,7 @@ internal class AuthorityOperationsWitness(
         require(Base64.getEncoder().encodeToString(bytes) == f[0])
         val signature = HexFormat.of().parseHex(f[1])
         require(HexFormat.of().formatHex(signature) == f[1])
-        require(Signature.getInstance("Ed25519").apply {
+        require(Signature.getInstance(WITNESS_SIGNATURE).apply {
             initVerify(verifier)
             update(bytes)
         }.verify(signature))
@@ -233,86 +295,117 @@ internal class AuthorityOperationsWitness(
         return record
     }
 
-    private fun readRecords(): List<AuthorityOperationsRecord> {
-        val bytes = Files.newInputStream(log, NOFOLLOW_LINKS).use {
-            it.readNBytes(AuthorityWire.LIMIT + 1)
+    private fun readRecords(channel: FileChannel): List<AuthorityOperationsRecord> {
+        val length = channel.size()
+        demand(AuthorityOperationsDenial.CAPACITY, length <= AuthorityWire.LIMIT)
+        val buffer = ByteBuffer.allocate(length.toInt())
+        channel.position(0L)
+        while (buffer.hasRemaining()) {
+            demand(AuthorityOperationsDenial.CORRUPT_LOG, channel.read(buffer) >= 0)
         }
-        require(bytes.size <= AuthorityWire.LIMIT)
+        demand(AuthorityOperationsDenial.CORRUPT_LOG, channel.size() == length)
+        val bytes = buffer.array()
         if (bytes.isEmpty()) return emptyList()
-        val lines = bytes.toString(Charsets.US_ASCII).split('\n')
-        require(lines.last().isEmpty())
-        val records = mutableListOf<AuthorityOperationsRecord>()
-        for (line in lines.dropLast(1)) {
-            val record = decode(line)
-            checkTransition(records, record)
-            records.add(record)
+        try {
+            val lines = bytes.toString(Charsets.US_ASCII).split('\n')
+            require(lines.last().isEmpty())
+            val records = mutableListOf<AuthorityOperationsRecord>()
+            for (line in lines.dropLast(1)) {
+                val record = decode(line)
+                checkTransition(records, record)
+                records.add(record)
+            }
+            return records
+        } catch (_: Exception) {
+            // A signed but invalid historic transition is also corrupt history.
+            throw AuthorityOperationsDenied(AuthorityOperationsDenial.CORRUPT_LOG)
         }
-        return records
     }
 
     private fun checkTransition(records: List<AuthorityOperationsRecord>, next: AuthorityOperationsRecord) {
         val old = records.lastOrNull()
-        require(next.generation == records.size.toLong() + 1L &&
+        demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.generation == records.size.toLong() + 1L &&
             next.predecessor == (old?.digest(register) ?: AuthorityWire.ABSENT))
         if (old == null) {
-            require(next.phase == AuthorityOperationsPhase.ACTIVE && next.rootVersion == 0L &&
+            demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.phase == AuthorityOperationsPhase.ACTIVE && next.rootVersion == 0L &&
                 next.segments.size == 1 && next.segments.single().credentialId == next.credentials.history)
             return
         }
-        require(old.phase != AuthorityOperationsPhase.RETIRED)
-        require(next.markerSha256 == old.markerSha256)
+        demand(AuthorityOperationsDenial.INVALID_TRANSITION, old.phase != AuthorityOperationsPhase.RETIRED)
+        demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.markerSha256 == old.markerSha256)
         val sameHistory = next.segments == old.segments && next.rootVersion == old.rootVersion &&
             next.rootSha256 == old.rootSha256
         when (next.phase) {
             AuthorityOperationsPhase.ACTIVE -> {
-                require(old.phase in setOf(AuthorityOperationsPhase.ACTIVE, AuthorityOperationsPhase.VERIFIED))
-                require(next.rootVersion == old.rootVersion + 1L && next.rootSha256 != old.rootSha256)
-                require(next.segments.size == old.segments.size &&
+                demand(AuthorityOperationsDenial.INVALID_TRANSITION, old.phase in setOf(AuthorityOperationsPhase.ACTIVE, AuthorityOperationsPhase.VERIFIED))
+                demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.rootVersion == old.rootVersion + 1L && next.rootSha256 != old.rootSha256)
+                demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.segments.size == old.segments.size &&
                     next.segments.dropLast(1) == old.segments.dropLast(1) &&
                     next.segments.last().credentialId == old.segments.last().credentialId &&
                     next.segments.last().length > old.segments.last().length)
             }
-            AuthorityOperationsPhase.FROZEN -> require(
+            AuthorityOperationsPhase.FROZEN -> demand(AuthorityOperationsDenial.INVALID_TRANSITION, 
                 old.phase in setOf(AuthorityOperationsPhase.ACTIVE, AuthorityOperationsPhase.VERIFIED) && sameHistory)
             AuthorityOperationsPhase.PREPARED -> {
-                require(old.phase == AuthorityOperationsPhase.FROZEN && sameHistory &&
+                demand(AuthorityOperationsDenial.INVALID_TRANSITION, old.phase == AuthorityOperationsPhase.FROZEN && sameHistory &&
                     next.credentials != old.credentials)
                 val used = records.flatMap { it.credentials.values() }.toSet()
                 for ((before, after) in old.credentials.values().zip(next.credentials.values())) {
-                    require(before == after || after !in used)
+                    demand(AuthorityOperationsDenial.CREDENTIAL_REUSE, before == after || after !in used)
                 }
             }
             AuthorityOperationsPhase.CUTOVER -> {
-                require(old.phase == AuthorityOperationsPhase.PREPARED)
+                demand(AuthorityOperationsDenial.INVALID_TRANSITION, old.phase == AuthorityOperationsPhase.PREPARED)
                 val historyChanged = old.credentials.history != old.segments.last().credentialId
                 if (historyChanged) {
-                    require(next.rootVersion == old.rootVersion && next.rootSha256 == old.rootSha256 &&
+                    demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.rootVersion == old.rootVersion && next.rootSha256 == old.rootSha256 &&
                         next.segments.size == old.segments.size + 1 &&
                         next.segments.dropLast(1) == old.segments &&
                         next.segments.last().credentialId == old.credentials.history)
-                } else require(sameHistory)
+                } else demand(AuthorityOperationsDenial.INVALID_TRANSITION, sameHistory)
             }
-            AuthorityOperationsPhase.VERIFIED -> require(old.phase == AuthorityOperationsPhase.CUTOVER && sameHistory)
-            AuthorityOperationsPhase.QUARANTINED -> require(
+            AuthorityOperationsPhase.VERIFIED -> demand(AuthorityOperationsDenial.INVALID_TRANSITION, old.phase == AuthorityOperationsPhase.CUTOVER && sameHistory)
+            AuthorityOperationsPhase.QUARANTINED -> demand(AuthorityOperationsDenial.INVALID_TRANSITION, 
                 old.phase != AuthorityOperationsPhase.QUARANTINED && sameHistory)
-            AuthorityOperationsPhase.RETIRED -> require(sameHistory)
+            AuthorityOperationsPhase.RETIRED -> demand(AuthorityOperationsDenial.INVALID_TRANSITION, sameHistory)
         }
-        if (next.phase != AuthorityOperationsPhase.PREPARED) require(next.credentials == old.credentials)
+        if (next.phase != AuthorityOperationsPhase.PREPARED) demand(AuthorityOperationsDenial.INVALID_TRANSITION, next.credentials == old.credentials)
         val rotated = next.phase == AuthorityOperationsPhase.CUTOVER &&
             old.segments.last().credentialId != next.segments.last().credentialId
-        if (rotated) require(records.none { it.historyKeyProof == next.historyKeyProof })
-        else require(next.historyKeyProof == old.historyKeyProof)
+        if (rotated) demand(AuthorityOperationsDenial.KEY_REUSE, records.none { it.historyKeyProof == next.historyKeyProof })
+        else demand(AuthorityOperationsDenial.HISTORY_AUTHENTICATION, next.historyKeyProof == old.historyKeyProof)
     }
 
-    private fun <T> locked(action: () -> T): T {
-        storage()
-        return FileChannel.open(mutex, WRITE, NOFOLLOW_LINKS).use { channel ->
-            channel.lock().use { action() }
+    private fun <T> locked(action: (FileChannel, Any, Any) -> T): T =
+        synchronized(witnessJvmMonitor) {
+            guarded(AuthorityOperationsDenial.STORAGE_UNAVAILABLE) {
+                val mutexKey = fileKey(mutex)
+                val logKey = fileKey(log)
+                demand(AuthorityOperationsDenial.UNSAFE_STORAGE, mutexKey != logKey)
+                FileChannel.open(mutex, WRITE, NOFOLLOW_LINKS).use { lockChannel ->
+                    val lock = try {
+                        lockChannel.lock()
+                    } catch (_: OverlappingFileLockException) {
+                        // No retry in this JVM; distinct OS processes block in lock().
+                        throw AuthorityOperationsDenied(AuthorityOperationsDenial.STORAGE_BUSY)
+                    }
+                    lock.use {
+                        verifyStorage(logKey, mutexKey)
+                        FileChannel.open(log, READ, NOFOLLOW_LINKS).use { readChannel ->
+                            verifyStorage(logKey, mutexKey)
+                            action(readChannel, logKey, mutexKey)
+                        }
+                    }
+                }
+            }
         }
-    }
 
     @Synchronized
-    fun read(): AuthorityOperationsRecord? = locked { readRecords().lastOrNull() }
+    fun read(): AuthorityOperationsRecord? = locked { channel, logKey, mutexKey ->
+        val latest = readRecords(channel).lastOrNull()
+        verifyStorage(logKey, mutexKey)
+        latest
+    }
 
     /**
      * Exact expected witness digest, no automatic retry. A failed append or
@@ -322,42 +415,75 @@ internal class AuthorityOperationsWitness(
     @Synchronized
     fun advance(expected: String?, phase: AuthorityOperationsPhase, credentials: AuthorityCredentialIds,
                 evidenceSha256: String, image: AuthorityHistoryImage? = null,
-                activeHistoryKey: ByteArray? = null): AuthorityOperationsRecord = locked {
-        val records = readRecords()
-        val old = records.lastOrNull()
-        require(expected == old?.digest(register))
-        val terminal = phase in setOf(AuthorityOperationsPhase.QUARANTINED, AuthorityOperationsPhase.RETIRED)
-        val measurement = if (terminal) {
-            require(image == null && activeHistoryKey == null)
-            val prior = checkNotNull(old)
-            AuthorityOperationsHistory.Measurement(prior.markerSha256, prior.segments, prior.rootVersion,
-                prior.rootSha256, prior.historyKeyProof)
-        } else {
-            val newSegment = phase == AuthorityOperationsPhase.CUTOVER &&
-                old?.segments?.last()?.credentialId != credentials.history
-            val active = if (phase == AuthorityOperationsPhase.PREPARED)
-                checkNotNull(old).segments.last().credentialId else credentials.history
-            AuthorityOperationsHistory.measure(register, old, active, checkNotNull(activeHistoryKey),
-                checkNotNull(image), newSegment)
+                activeHistoryKey: ByteArray? = null): AuthorityOperationsRecord {
+        var mutationPossible = false
+        try {
+            return locked { readChannel, logKey, mutexKey ->
+                val records = readRecords(readChannel)
+                verifyStorage(logKey, mutexKey)
+                val old = records.lastOrNull()
+                demand(AuthorityOperationsDenial.STALE_CAS, expected == old?.digest(register))
+                demand(AuthorityOperationsDenial.INVALID_RECORD, credentials.values().all(AuthorityOperationsHistory::isDigest) &&
+                    credentials.values().distinct().size == 4 && AuthorityOperationsHistory.isDigest(evidenceSha256))
+                val terminal = phase in setOf(AuthorityOperationsPhase.QUARANTINED, AuthorityOperationsPhase.RETIRED)
+                val measurement = if (terminal) {
+                    demand(AuthorityOperationsDenial.INVALID_RECORD, image == null && activeHistoryKey == null)
+                    val prior = old ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.INVALID_TRANSITION)
+                    AuthorityOperationsHistory.Measurement(prior.markerSha256, prior.segments, prior.rootVersion,
+                        prior.rootSha256, prior.historyKeyProof)
+                } else {
+                    val newSegment = phase == AuthorityOperationsPhase.CUTOVER &&
+                        old?.segments?.last()?.credentialId != credentials.history
+                    val active = if (phase == AuthorityOperationsPhase.PREPARED)
+                        (old ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.INVALID_TRANSITION))
+                            .segments.last().credentialId else credentials.history
+                    AuthorityOperationsHistory.measure(register, old, active, activeHistoryKey ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.INVALID_RECORD),
+                        image ?: throw AuthorityOperationsDenied(AuthorityOperationsDenial.INVALID_RECORD), newSegment)
+                }
+                val next = AuthorityOperationsRecord(records.size.toLong() + 1L, expected ?: AuthorityWire.ABSENT,
+                    phase, credentials, measurement.marker, measurement.pins, measurement.version, measurement.root,
+                    measurement.keyProof, evidenceSha256)
+                val canonical = next.canonical(register)
+                guarded(AuthorityOperationsDenial.INVALID_RECORD) { parse(canonical) }
+                checkTransition(records, next)
+                val bytes = canonical.toByteArray(Charsets.US_ASCII)
+                val line = guarded(AuthorityOperationsDenial.SIGNER_MISMATCH) {
+                    val signature = Signature.getInstance(WITNESS_SIGNATURE).apply {
+                        initSign(signer)
+                        update(bytes)
+                    }.sign()
+                    val encoded = Base64.getEncoder().encodeToString(bytes) + "." + HexFormat.of().formatHex(signature)
+                    // A mismatched signer must fail before mutating the log.
+                    demand(AuthorityOperationsDenial.SIGNER_MISMATCH, decode(encoded) == next)
+                    encoded
+                }
+                val frame = (line + "\n").toByteArray(Charsets.US_ASCII)
+                val originalSize = readChannel.size()
+                demand(AuthorityOperationsDenial.CAPACITY, originalSize <= AuthorityWire.LIMIT - frame.size.toLong())
+                verifyStorage(logKey, mutexKey)
+                // Linux append-only requires O_APPEND; READ + APPEND is not a
+                // supported FileChannel combination. Bind the second open to the
+                // checked path identity while holding the dedicated mutex.
+                FileChannel.open(log, WRITE, APPEND, NOFOLLOW_LINKS).use { channel ->
+                    verifyStorage(logKey, mutexKey)
+                    demand(AuthorityOperationsDenial.UNSAFE_STORAGE, channel.size() == originalSize)
+                    try {
+                        mutationPossible = true
+                        val buffer = ByteBuffer.wrap(frame)
+                        while (buffer.hasRemaining()) channel.write(buffer)
+                        channel.force(true)
+                        verifyStorage(logKey, mutexKey)
+                        demand(AuthorityOperationsDenial.UNSAFE_STORAGE, channel.size() == originalSize + frame.size)
+                    } catch (_: Exception) {
+                        // A mutation may have occurred; no refusal/acknowledgement.
+                        throw AuthorityOperationsDenied(AuthorityOperationsDenial.PUBLICATION_UNCERTAIN)
+                    }
+                }
+                next
+            }
+        } catch (failure: Exception) {
+            if (mutationPossible) throw AuthorityOperationsDenied(AuthorityOperationsDenial.PUBLICATION_UNCERTAIN)
+            throw failure
         }
-        val next = AuthorityOperationsRecord(records.size.toLong() + 1L, expected ?: AuthorityWire.ABSENT,
-            phase, credentials, measurement.marker, measurement.pins, measurement.version, measurement.root,
-            measurement.keyProof, evidenceSha256)
-        val canonical = next.canonical(register)
-        parse(canonical)
-        checkTransition(records, next)
-        val bytes = canonical.toByteArray(Charsets.US_ASCII)
-        val signature = Signature.getInstance("Ed25519").apply { initSign(signer); update(bytes) }.sign()
-        val line = Base64.getEncoder().encodeToString(bytes) + "." + HexFormat.of().formatHex(signature)
-        // A mismatched signer must fail before mutating the log.
-        require(decode(line) == next)
-        val frame = (line + "\n").toByteArray(Charsets.US_ASCII)
-        require(Files.size(log) <= AuthorityWire.LIMIT - frame.size.toLong())
-        FileChannel.open(log, WRITE, APPEND, NOFOLLOW_LINKS).use { channel ->
-            val buffer = ByteBuffer.wrap(frame)
-            while (buffer.hasRemaining()) channel.write(buffer)
-            channel.force(true)
-        }
-        next
     }
 }

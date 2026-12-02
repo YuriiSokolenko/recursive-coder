@@ -200,10 +200,22 @@ history key to the witness; merely relabeling an old 32-byte random key is
 rejected. The proof is not the credential ID or the secret itself. The
 aggregate history and witness log are bounded at 16 MiB and there are at
 most 128 segments; exhaustion fails closed. Old bytes are never rewritten.
-A cutover cannot advance
-the root; publication requires exactly one valid successor. Frozen and
+A cutover cannot advance the root; publication requires exactly one valid
+successor. Frozen and
 prepared states cannot publish, and quarantine cannot transition to any
-active state. A stale witness CAS or torn signed record fails closed.
+active state. A stale witness CAS or torn signed record fails closed. The owned
+`AuthorityOperationsDenial` codes distinguish stale CAS (do not retry
+automatically), invalid transitions and credentials (reject the operation),
+history authentication or image mismatch (freeze and investigate), unsafe
+or unavailable storage (stop admission), corrupt signed history (retain
+evidence; never repair), capacity exhaustion (stop publication), signer
+mismatch (reject before append), and uncertain publication (quarantine;
+readback is never acknowledgement). Unexpected ordinary exceptions are
+redacted at the relevant boundary. Same-JVM witness opens are serialized
+before acquiring the OS mutex; different JVMs contend on the actual lock.
+The append-only guard runs under that lock and checks the same path file
+identity around read and append opens. Protected parent directories remain
+a prerequisite; this does not attest a privileged filesystem administrator.
 
 The qualification component consumes independently collected byte images
 and operator evidence digests. It does not itself collect remote files,
@@ -226,12 +238,12 @@ storage; never use the live register or restore it for testing.
 | --- | --- | --- |
 | Distinct administration and independent enrollment | Real separate Linux host and witness, independent inventory, protected directories and principals, reviewed artifact and dependency closure | Not performed |
 | SSH client and host key rotation | Actual pinned connection, forced command only, denied old client and old host pin, no forwarding or lingering sessions | Not performed |
-| Transport MAC cutover | Same identity and byte-identical history, denied old MAC/replay/stale CAS, new-key positive CAS on qualification register | Local process regression only; exact-head CI pending |
+| Transport MAC cutover | Same identity and byte-identical history, denied old MAC/replay/stale CAS, new-key positive CAS on qualification register | Local process regression only |
 | History credential rotation | Implemented immutable segment transition, retained old bytes, full verification and revoked old write credential | Qualification verifier and signed witness tests; physical segment deployment and revocation not implemented |
 | Latestness and quarantine | Independent witness continuity, coherent rollback, reset, wrong key, lost witness, administrative restore, retirement and interrupted cutover | Local signed witness and adapter fault tests only; independent witness deployment not performed |
 | Concurrency and crashes | In-flight old process drainage, competing new/stale clients, crash before/after every witness and cutover boundary, ambiguous publication denial | Local process regression only; distributed boundaries not implemented |
 | Append-only and durability | Actual positive Linux append-only enforcement, protected lock and directory identity, file/directory forces, controlled power interruption and restart on persistent hardware | Not performed |
-| Repository trust | All six exact-head CI jobs, independent strict review, explicit owner approval | Pending |
+| Repository trust | All six exact-head CI jobs, independent strict review, explicit owner approval | See PR verification record |
 
 For the real deployment record the OS/kernel, filesystem and mount options,
 persistent device and write-cache/power-loss behavior, actual inode and
