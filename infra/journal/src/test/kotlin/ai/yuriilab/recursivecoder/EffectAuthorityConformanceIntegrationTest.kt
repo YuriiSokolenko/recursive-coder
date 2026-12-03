@@ -12,17 +12,17 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertFails
-import kotlin.test.assertContentEquals
-import kotlin.test.assertIs
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 
 @Retention(AnnotationRetention.RUNTIME)
 @Target(AnnotationTarget.CLASS)
@@ -322,6 +322,8 @@ abstract class EffectAuthorityAdapterContract {
     }
 }
 
+private const val ROTATED_TRANSPORT_KEY: Byte = 8
+
 @Tag("integration")
 @EffectAuthorityConformance(adapter = "ai.yuriilab.recursivecoder.SshEffectAntiRollbackAuthority")
 class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContract() {
@@ -434,7 +436,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         // New key staged on the client before server cutover must fail closed.
         assertEquals(EffectAuthorityRead.Unauthenticated, fresh.read(register))
         assertEquals(EffectAuthorityPublication.Unauthenticated, fresh.compareAndSet(next, last))
-        replaceTransportKey(8)
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
 
         assertEquals(EffectAuthorityRead.Authenticated(next), fresh.read(register))
         assertEquals(EffectAuthorityRead.Unauthenticated, old.read(register))
@@ -484,7 +486,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         val result = client("after-primary").compareAndSet(genesis, next)
         assertEquals(EffectAuthorityPublication.Uncertain, result)
         val before = historyFiles().map { Files.readAllBytes(it) }
-        replaceTransportKey(8)
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
         val fresh = rotatedClient()
         assertEquals(EffectAuthorityRead.Unavailable, fresh.read(register))
         assertEquals(EffectAuthorityPublication.Unavailable, fresh.bootstrap(genesis))
@@ -504,7 +506,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         val result = client("after-both").compareAndSet(genesis, next)
         assertEquals(EffectAuthorityPublication.Uncertain, result)
         val before = historyFiles().map { Files.readAllBytes(it) }
-        replaceTransportKey(8)
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
         assertEquals(EffectAuthorityRead.Authenticated(next), rotatedClient().read(register))
         assertEquals(EffectAuthorityPublicationDisposition.QUARANTINED,
             EffectAuthorityPolicy.disposition(result, next))
@@ -524,7 +526,7 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         assertEquals(EffectAuthorityRead.Unauthenticated, client().read(register))
         assertEquals(EffectAuthorityPublication.Unauthenticated, client().bootstrap(genesis))
         assertEquals(EffectAuthorityPublication.Unauthenticated, client().compareAndSet(next, terminal(next)))
-        replaceTransportKey(8)
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
         assertEquals(EffectAuthorityRead.Unauthenticated, rotatedClient().read(register))
         historyFiles().zip(before).forEach { (path, bytes) ->
             assertContentEquals(bytes, Files.readAllBytes(path))
@@ -555,10 +557,10 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
 
     override fun client(fault: String, register: EffectAuthorityRegister, wrongKey: Boolean,
                         timeout: Duration): HostEffectAntiRollbackAuthority =
-        clientWithTransportKey(if (wrongKey) 8 else 7, fault, register, timeout)
+        clientWithTransportKey(if (wrongKey) ROTATED_TRANSPORT_KEY else 7, fault, register, timeout)
 
     private fun rotatedClient(): HostEffectAntiRollbackAuthority =
-        clientWithTransportKey(8, "none", register, Duration.ofSeconds(20))
+        clientWithTransportKey(ROTATED_TRANSPORT_KEY, "none", register, Duration.ofSeconds(20))
 
     private fun clientWithTransportKey(key: Byte, fault: String, register: EffectAuthorityRegister,
                                        timeout: Duration): HostEffectAntiRollbackAuthority =

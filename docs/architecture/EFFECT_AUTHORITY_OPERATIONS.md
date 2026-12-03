@@ -201,18 +201,22 @@ rejected. The proof is not the credential ID or the secret itself. The
 aggregate history and witness log are bounded at 16 MiB and there are at
 most 128 segments; exhaustion fails closed. Old bytes are never rewritten.
 A cutover cannot advance the root; publication requires exactly one valid
-successor. Frozen and
-prepared states cannot publish, and quarantine cannot transition to any
-active state. A stale witness CAS or torn signed record fails closed. The owned
-`AuthorityOperationsDenial` codes distinguish stale CAS (do not retry
-automatically), invalid transitions and credentials (reject the operation),
+successor. Frozen and prepared states cannot publish, and quarantine cannot
+transition to any active state. A stale witness CAS or torn signed record
+fails closed. The owned `AuthorityOperationsDenial` codes distinguish stale
+CAS (do not retry automatically), invalid transitions and credentials
+(reject the operation),
 history authentication or image mismatch (freeze and investigate), unsafe
 or unavailable storage (stop admission), corrupt signed history (retain
 evidence; never repair), capacity exhaustion (stop publication), signer
-mismatch (reject before append), and uncertain publication (quarantine;
-readback is never acknowledgement). Unexpected ordinary exceptions are
-redacted at the relevant boundary. Same-JVM witness opens are serialized
-before acquiring the OS mutex; different JVMs contend on the actual lock.
+mismatch (reject before reading or appending), and uncertain publication
+(quarantine; readback is never acknowledgement). A domain-separated signed
+probe verifies the configured signer/verifier pair before reading the log.
+This detects inconsistent keys, not substitution of both keys; the expected
+verifier must still be pinned independently by the operator. Unexpected
+ordinary exceptions are redacted at the relevant boundary. Same-JVM witness
+opens are serialized before acquiring the OS mutex; different JVMs contend
+on the actual lock.
 The append-only guard runs under that lock and checks the same path file
 identity around read and append opens. Protected parent directories remain
 a prerequisite; this does not attest a privileged filesystem administrator.
@@ -261,5 +265,6 @@ evidence exists. Keep #105 runtime integration and Started publication
 blocked; no Session Protocol v1, C3 pin or CI trust-boundary change is
 authorized by this document.
 
-Related: [Effect intents and independent authority deployment](EFFECT_INTENTS.md),
+Related:
+[Effect intents and independent authority deployment](EFFECT_INTENTS.md),
 [checkpoint policies](SESSION_CHECKPOINTS.md), #104, #105, #106 and #241.

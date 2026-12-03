@@ -1,22 +1,23 @@
 package ai.yuriilab.recursivecoder
 
+import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.security.KeyPairGenerator
-import java.security.KeyPair
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
-import java.nio.channels.FileChannel
-import java.nio.file.StandardOpenOption.WRITE
 import java.util.concurrent.TimeUnit
-import org.junit.jupiter.api.Tag
-import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.io.TempDir
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import org.junit.jupiter.api.Tag
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 
 @Tag("integration")
 class AuthorityOperationsWitnessIntegrationTest {
@@ -46,15 +47,18 @@ class AuthorityOperationsWitnessIntegrationTest {
         segments.map { AuthoritySegmentImage(it, it.copyOf()) })
     private val pair: KeyPair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
     private fun witness(create: Boolean = true, enforce: Boolean = false,
-                        signing: KeyPair = pair): AuthorityOperationsWitness {
+                        signing: KeyPair = pair, verifying: KeyPair = pair,
+                        fault: (AuthorityWitnessFaultPoint) -> Unit = {}): AuthorityOperationsWitness {
         val log = directory.resolve("witness")
         val mutex = directory.resolve("mutex")
         if (create) {
             Files.createFile(log)
             Files.createFile(mutex)
         }
-        return if (enforce) AuthorityOperationsWitness(register, log, mutex, signing.private, pair.public)
-        else AuthorityOperationsWitness(register, log, mutex, signing.private, pair.public, requireAppendOnly = false)
+        return if (enforce) AuthorityOperationsWitness(register, log, mutex, signing.private, verifying.public)
+        else AuthorityOperationsWitness(
+            register, log, mutex, signing.private, verifying.public, requireAppendOnly = false, fault = fault
+        )
     }
 
     private fun denied(code: AuthorityOperationsDenial, action: () -> Unit) {
@@ -75,7 +79,9 @@ class AuthorityOperationsWitnessIntegrationTest {
         val prepared = advance(w, frozen, AuthorityOperationsPhase.PREPARED, newIds, image(original), oldKey)
         val header = AuthorityOperationsHistory.successorHeader(register, prepared.segments.last(),
             prepared.rootSha256, newIds.history, newKey)
-        denied(AuthorityOperationsDenial.HISTORY_AUTHENTICATION) { advance(w, prepared, AuthorityOperationsPhase.CUTOVER, newIds, image(original, header), oldKey) }
+        denied(AuthorityOperationsDenial.HISTORY_AUTHENTICATION) {
+            advance(w, prepared, AuthorityOperationsPhase.CUTOVER, newIds, image(original, header), oldKey)
+        }
         val relabeledOldKey = AuthorityOperationsHistory.successorHeader(register, prepared.segments.last(),
             prepared.rootSha256, newIds.history, oldKey)
         denied(AuthorityOperationsDenial.KEY_REUSE) {
@@ -86,12 +92,18 @@ class AuthorityOperationsWitnessIntegrationTest {
         assertEquals(published.rootSha256, verified.rootSha256)
         assertEquals(published.segments.single(), verified.segments.first())
         val extended = append(header, nextRoot, newKey)
-        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) { advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(marker, extended), newKey) }
-        denied(AuthorityOperationsDenial.HISTORY_AUTHENTICATION) { advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(original, extended), oldKey) }
+        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) {
+            advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(marker, extended), newKey)
+        }
+        denied(AuthorityOperationsDenial.HISTORY_AUTHENTICATION) {
+            advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(original, extended), oldKey)
+        }
         val latest = advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(original, extended), newKey)
         assertEquals(EffectAuthorityPolicy.digest(nextRoot), latest.rootSha256)
         assertEquals(latest, w.read())
-        denied(AuthorityOperationsDenial.STALE_CAS) { advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(original, extended), newKey) }
+        denied(AuthorityOperationsDenial.STALE_CAS) {
+            advance(w, verified, AuthorityOperationsPhase.ACTIVE, newIds, image(original, extended), newKey)
+        }
         assertEquals(latest, w.read())
     }
 
@@ -102,15 +114,27 @@ class AuthorityOperationsWitnessIntegrationTest {
         val original = append(marker, genesis, oldKey)
         val published = advance(w, enrolled, AuthorityOperationsPhase.ACTIVE, oldIds, image(original), oldKey)
         val before = Files.readAllBytes(directory.resolve("witness"))
-        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) { advance(w, published, AuthorityOperationsPhase.FROZEN, oldIds, image(marker), oldKey) }
-        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) { advance(w, published, AuthorityOperationsPhase.FROZEN, oldIds,
-            AuthorityHistoryImage(marker, listOf(AuthoritySegmentImage(original, marker))), oldKey) }
-        denied(AuthorityOperationsDenial.STALE_CAS) { advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey) }
+        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) {
+            advance(w, published, AuthorityOperationsPhase.FROZEN, oldIds, image(marker), oldKey)
+        }
+        denied(AuthorityOperationsDenial.IMAGE_MISMATCH) {
+            advance(
+                w, published, AuthorityOperationsPhase.FROZEN, oldIds,
+                AuthorityHistoryImage(marker, listOf(AuthoritySegmentImage(original, marker))), oldKey
+            )
+        }
+        denied(AuthorityOperationsDenial.STALE_CAS) {
+            advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
+        }
         assertContentEquals(before, Files.readAllBytes(directory.resolve("witness")))
         val quarantined = w.advance(published.digest(register), AuthorityOperationsPhase.QUARANTINED, oldIds, hash('f'))
-        denied(AuthorityOperationsDenial.INVALID_TRANSITION) { advance(w, quarantined, AuthorityOperationsPhase.FROZEN, oldIds, image(original), oldKey) }
+        denied(AuthorityOperationsDenial.INVALID_TRANSITION) {
+            advance(w, quarantined, AuthorityOperationsPhase.FROZEN, oldIds, image(original), oldKey)
+        }
         val retired = w.advance(quarantined.digest(register), AuthorityOperationsPhase.RETIRED, oldIds, hash('f'))
-        denied(AuthorityOperationsDenial.INVALID_TRANSITION) { advance(w, retired, AuthorityOperationsPhase.FROZEN, oldIds, image(original), oldKey) }
+        denied(AuthorityOperationsDenial.INVALID_TRANSITION) {
+            advance(w, retired, AuthorityOperationsPhase.FROZEN, oldIds, image(original), oldKey)
+        }
         assertEquals(retired, w.read())
     }
 
@@ -134,7 +158,9 @@ class AuthorityOperationsWitnessIntegrationTest {
         assertEquals(cutover, witness(create = false).read())
         val verified = advance(restarted, cutover, AuthorityOperationsPhase.VERIFIED, rotated, image(marker), oldKey)
         val published = advance(restarted, verified, AuthorityOperationsPhase.ACTIVE, rotated, image(original), oldKey)
-        val frozenAgain = advance(restarted, published, AuthorityOperationsPhase.FROZEN, rotated, image(original), oldKey)
+        val frozenAgain = advance(
+            restarted, published, AuthorityOperationsPhase.FROZEN, rotated, image(original), oldKey
+        )
         denied(AuthorityOperationsDenial.CREDENTIAL_REUSE) {
             advance(restarted, frozenAgain, AuthorityOperationsPhase.PREPARED, oldIds, image(original), oldKey)
         }
@@ -185,6 +211,131 @@ class AuthorityOperationsWitnessIntegrationTest {
             advance(mismatch, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
         }
         assertEquals(0L, Files.size(directory.resolve("witness")))
+    }
+
+    @Test
+    fun mismatchedVerifierOnExistingLogIsConfigurationErrorNotCorruption() {
+        val w = witness()
+        val enrolled = advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
+        val log = directory.resolve("witness")
+        val before = Files.readAllBytes(log)
+        val other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair()
+        val mismatch = witness(create = false, verifying = other)
+        denied(AuthorityOperationsDenial.SIGNER_MISMATCH) { mismatch.read() }
+        denied(AuthorityOperationsDenial.SIGNER_MISMATCH) {
+            advance(mismatch, enrolled, AuthorityOperationsPhase.FROZEN, oldIds, image(marker), oldKey)
+        }
+        assertContentEquals(before, Files.readAllBytes(log))
+        assertEquals(enrolled, w.read())
+    }
+
+    @Test
+    fun failedPublicationAfterWriteBeforeForceNeverReturnsAcknowledgement() =
+        assertUncertainPublication(AuthorityWitnessFaultPoint.AFTER_WRITE_BEFORE_FORCE)
+
+    @Test
+    fun failedPublicationAfterLockReleaseNeverReturnsAcknowledgement() =
+        assertUncertainPublication(AuthorityWitnessFaultPoint.AFTER_LOCK_RELEASE)
+
+    private fun assertUncertainPublication(point: AuthorityWitnessFaultPoint) {
+        // Each test gets an independent temporary register. Do not perform
+        // another publication after the ambiguous outcome.
+        val w = witness()
+        val previous = advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
+        val log = directory.resolve("witness")
+        val history = append(marker, genesis, oldKey)
+        val before = Files.readAllBytes(log)
+        var injected = false
+        val failing = witness(create = false, fault = {
+            if (it == point) {
+                injected = true
+                throw IOException("fixture publication fault")
+            }
+        })
+        denied(AuthorityOperationsDenial.PUBLICATION_UNCERTAIN) {
+            advance(failing, previous, AuthorityOperationsPhase.ACTIVE, oldIds, image(history), oldKey)
+        }
+        assertTrue(injected)
+        val after = Files.readAllBytes(log)
+        assertTrue(after.size > before.size)
+        assertContentEquals(before, after.copyOf(before.size))
+        // Readback may observe the record; the invocation still failed.
+        // Before force this proves visibility only, not physical durability.
+        val latest = checkNotNull(witness(create = false).read())
+        assertEquals(previous.generation + 1, latest.generation)
+        assertEquals(previous.digest(register), latest.predecessor)
+        assertEquals(EffectAuthorityPolicy.digest(genesis), latest.rootSha256)
+        assertContentEquals(after, Files.readAllBytes(log))
+        // A separate, explicit operator decision quarantines the register.
+        val quarantined = w.advance(
+            latest.digest(register), AuthorityOperationsPhase.QUARANTINED, oldIds, hash('f')
+        )
+        assertEquals(AuthorityOperationsPhase.QUARANTINED, quarantined.phase)
+        denied(AuthorityOperationsDenial.INVALID_TRANSITION) {
+            advance(w, quarantined, AuthorityOperationsPhase.FROZEN, oldIds, image(history), oldKey)
+        }
+        assertEquals(quarantined, witness(create = false).read())
+    }
+
+    @Test
+    fun overlappingLockAndUnavailableStorageAreDistinctFromCorruptLog() {
+        val w = witness()
+        val enrolled = advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
+        val log = directory.resolve("witness")
+        val before = Files.readAllBytes(log)
+        FileChannel.open(directory.resolve("mutex"), WRITE).use { channel ->
+            channel.lock().use {
+                denied(AuthorityOperationsDenial.STORAGE_BUSY) { w.read() }
+                denied(AuthorityOperationsDenial.STORAGE_BUSY) {
+                    advance(w, enrolled, AuthorityOperationsPhase.FROZEN, oldIds, image(marker), oldKey)
+                }
+            }
+        }
+        // On Linux a regular file used as a parent causes ENOTDIR, not
+        // NoSuchFileException. The real storage boundary must redact it.
+        val unavailable = AuthorityOperationsWitness(
+            register, log.resolve("not-a-directory"), directory.resolve("mutex"),
+            pair.private, pair.public, requireAppendOnly = false
+        )
+        denied(AuthorityOperationsDenial.STORAGE_UNAVAILABLE) { unavailable.read() }
+        denied(AuthorityOperationsDenial.STORAGE_UNAVAILABLE) {
+            advance(unavailable, enrolled, AuthorityOperationsPhase.FROZEN, oldIds, image(marker), oldKey)
+        }
+        assertContentEquals(before, Files.readAllBytes(log))
+        assertEquals(enrolled, w.read())
+    }
+
+    @Test
+    fun malformedRecordInputsAreRejectedWithoutChangingHistory() {
+        val w = witness()
+        val enrolled = advance(w, null, AuthorityOperationsPhase.ACTIVE, oldIds, image(marker), oldKey)
+        val expected = enrolled.digest(register)
+        val log = directory.resolve("witness")
+        val before = Files.readAllBytes(log)
+        val phase = AuthorityOperationsPhase.FROZEN
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, phase, oldIds.copy(sshClient = "invalid"), hash('f'), image(marker), oldKey)
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, phase, oldIds.copy(sshClient = oldIds.sshHost), hash('f'), image(marker), oldKey)
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, phase, oldIds, "invalid", image(marker), oldKey)
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, phase, oldIds, hash('f'), activeHistoryKey = oldKey)
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, phase, oldIds, hash('f'), image(marker))
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, AuthorityOperationsPhase.QUARANTINED, oldIds, hash('f'), image(marker))
+        }
+        denied(AuthorityOperationsDenial.INVALID_RECORD) {
+            w.advance(expected, AuthorityOperationsPhase.RETIRED, oldIds, hash('f'), activeHistoryKey = oldKey)
+        }
+        assertContentEquals(before, Files.readAllBytes(log))
+        assertEquals(enrolled, w.read())
     }
 
     @Test
@@ -278,8 +429,12 @@ object AuthorityWitnessProcessFixture {
     fun main(args: Array<String>) {
         val directory = Path.of(args[0])
         val factory = KeyFactory.getInstance("Ed25519")
-        val privateKey = factory.generatePrivate(PKCS8EncodedKeySpec(Files.readAllBytes(directory.resolve("fixture-private"))))
-        val publicKey = factory.generatePublic(X509EncodedKeySpec(Files.readAllBytes(directory.resolve("fixture-public"))))
+        val privateKey = factory.generatePrivate(
+            PKCS8EncodedKeySpec(Files.readAllBytes(directory.resolve("fixture-private")))
+        )
+        val publicKey = factory.generatePublic(
+            X509EncodedKeySpec(Files.readAllBytes(directory.resolve("fixture-public")))
+        )
         val register = EffectAuthorityRegister("host", "session", "register", "a".repeat(64))
         val ids = AuthorityCredentialIds("1".repeat(64), "2".repeat(64), "3".repeat(64), "4".repeat(64))
         val marker = Files.readAllBytes(directory.resolve("fixture-marker"))
@@ -289,7 +444,9 @@ object AuthorityWitnessProcessFixture {
         Files.createFile(directory.resolve("ready-" + args[2]))
         try {
             witness.advance(args[1], AuthorityOperationsPhase.ACTIVE, ids, "f".repeat(64),
-                AuthorityHistoryImage(marker, listOf(AuthoritySegmentImage(bytes, bytes.copyOf()))), ByteArray(32) { 9 })
+                AuthorityHistoryImage(marker, listOf(AuthoritySegmentImage(bytes, bytes.copyOf()))),
+                ByteArray(32) { 9 }
+            )
             println("COMMITTED")
         } catch (denied: AuthorityOperationsDenied) {
             println(denied.denial.code)
