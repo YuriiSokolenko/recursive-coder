@@ -12,17 +12,17 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertFails
-import kotlin.test.assertContentEquals
-import kotlin.test.assertIs
-import kotlin.test.assertNotNull
-import kotlin.test.assertTrue
 
 @Retention(AnnotationRetention.RUNTIME)
 @Target(AnnotationTarget.CLASS)
@@ -322,6 +322,8 @@ abstract class EffectAuthorityAdapterContract {
     }
 }
 
+private const val ROTATED_TRANSPORT_KEY: Byte = 8
+
 @Tag("integration")
 @EffectAuthorityConformance(adapter = "ai.yuriilab.recursivecoder.SshEffectAntiRollbackAuthority")
 class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContract() {
@@ -407,6 +409,130 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
         assertFails { connect(timeout = Duration.ZERO) }
     }
 
+    // This fixture replaces only the transport key file while no host process
+    // is active. It is not a distributed administrative rotation procedure.
+    private fun replaceTransportKey(value: Byte) {
+        val staged = directory.resolve("staged-transport")
+        Files.createFile(staged, PosixFilePermissions.asFileAttribute(
+            PosixFilePermissions.fromString("rw-------")))
+        Files.write(staged, ByteArray(32) { value })
+        Files.move(staged, keyFile("transport"), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    private fun historyFiles() = listOf(primary(), mirror(), lock())
+
+    @Test
+    fun transportCredentialCutoverPreservesHistoryAndRejectsStaleClients() {
+        provision()
+        val old = client()
+        val fresh = rotatedClient()
+        val next = started()
+        val last = terminal(next)
+        assertTrue(EffectAuthorityPolicy.acknowledges(old.bootstrap(genesis), genesis))
+        assertTrue(EffectAuthorityPolicy.acknowledges(old.compareAndSet(genesis, next), next))
+        val before = historyFiles().map { Files.readAllBytes(it) }
+
+        // New key staged on the client before server cutover must fail closed.
+        assertEquals(EffectAuthorityRead.Unauthenticated, fresh.read(register))
+        assertEquals(EffectAuthorityPublication.Unauthenticated, fresh.compareAndSet(next, last))
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
+
+        assertEquals(EffectAuthorityRead.Authenticated(next), fresh.read(register))
+        assertEquals(EffectAuthorityRead.Unauthenticated, old.read(register))
+        assertEquals(EffectAuthorityPublication.Unauthenticated, old.compareAndSet(next, last))
+        assertEquals(EffectAuthorityPublication.Refused(EffectAuthorityRefusal.ALREADY_INITIALIZED),
+            fresh.bootstrap(genesis))
+        assertEquals(EffectAuthorityPublication.Refused(EffectAuthorityRefusal.STALE_PREDECESSOR),
+            fresh.compareAndSet(genesis, next))
+        historyFiles().zip(before).forEach { (path, bytes) ->
+            assertContentEquals(bytes, Files.readAllBytes(path))
+        }
+
+        // Competing stale and current clients after cutover: the stale
+        // credential cannot publish even with the exact current predecessor.
+        val executor = Executors.newFixedThreadPool(2)
+        val start = CountDownLatch(1)
+        try {
+            val stale = executor.submit<EffectAuthorityPublication> {
+                start.await()
+                old.compareAndSet(next, last)
+            }
+            val current = executor.submit<EffectAuthorityPublication> {
+                start.await()
+                fresh.compareAndSet(next, last)
+            }
+            start.countDown()
+            assertEquals(EffectAuthorityPublication.Unauthenticated, stale.get(30, TimeUnit.SECONDS))
+            assertTrue(EffectAuthorityPolicy.acknowledges(current.get(30, TimeUnit.SECONDS), last))
+        } finally {
+            executor.shutdownNow()
+        }
+        assertEquals(EffectAuthorityRead.Authenticated(last), fresh.read(register))
+        assertContentEquals(before.last(), Files.readAllBytes(lock()))
+        for ((index, path) in historyFiles().take(2).withIndex()) {
+            val bytes = Files.readAllBytes(path)
+            assertTrue(bytes.size > before[index].size)
+            assertContentEquals(before[index], bytes.copyOf(before[index].size))
+        }
+        assertContentEquals(Files.readAllBytes(primary()), Files.readAllBytes(mirror()))
+    }
+
+    @Test
+    fun transportCutoverDoesNotRepairDivergenceOrAcknowledgeLostPublication() {
+        provision()
+        assertTrue(EffectAuthorityPolicy.acknowledges(client().bootstrap(genesis), genesis))
+        val next = started()
+        val result = client("after-primary").compareAndSet(genesis, next)
+        assertEquals(EffectAuthorityPublication.Uncertain, result)
+        val before = historyFiles().map { Files.readAllBytes(it) }
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
+        val fresh = rotatedClient()
+        assertEquals(EffectAuthorityRead.Unavailable, fresh.read(register))
+        assertEquals(EffectAuthorityPublication.Unavailable, fresh.bootstrap(genesis))
+        assertEquals(EffectAuthorityPublication.Unavailable, fresh.compareAndSet(genesis, next))
+        assertEquals(EffectAuthorityPublicationDisposition.QUARANTINED,
+            EffectAuthorityPolicy.disposition(result, next))
+        historyFiles().zip(before).forEach { (path, bytes) ->
+            assertContentEquals(bytes, Files.readAllBytes(path))
+        }
+    }
+
+    @Test
+    fun rotatedTransportReadbackDoesNotAcknowledgePreviousInvocation() {
+        provision()
+        assertTrue(EffectAuthorityPolicy.acknowledges(client().bootstrap(genesis), genesis))
+        val next = started()
+        val result = client("after-both").compareAndSet(genesis, next)
+        assertEquals(EffectAuthorityPublication.Uncertain, result)
+        val before = historyFiles().map { Files.readAllBytes(it) }
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
+        assertEquals(EffectAuthorityRead.Authenticated(next), rotatedClient().read(register))
+        assertEquals(EffectAuthorityPublicationDisposition.QUARANTINED,
+            EffectAuthorityPolicy.disposition(result, next))
+        historyFiles().zip(before).forEach { (path, bytes) ->
+            assertContentEquals(bytes, Files.readAllBytes(path))
+        }
+    }
+
+    @Test
+    fun historyKeyReplacementRemainsUnsupportedAndDoesNotMutateHistory() {
+        provision()
+        assertTrue(EffectAuthorityPolicy.acknowledges(client().bootstrap(genesis), genesis))
+        val next = started()
+        assertTrue(EffectAuthorityPolicy.acknowledges(client().compareAndSet(genesis, next), next))
+        val before = historyFiles().map { Files.readAllBytes(it) }
+        Files.write(keyFile("history"), ByteArray(32) { 10 })
+        assertEquals(EffectAuthorityRead.Unauthenticated, client().read(register))
+        assertEquals(EffectAuthorityPublication.Unauthenticated, client().bootstrap(genesis))
+        assertEquals(EffectAuthorityPublication.Unauthenticated, client().compareAndSet(next, terminal(next)))
+        replaceTransportKey(ROTATED_TRANSPORT_KEY)
+        assertEquals(EffectAuthorityRead.Unauthenticated, rotatedClient().read(register))
+        historyFiles().zip(before).forEach { (path, bytes) ->
+            assertContentEquals(bytes, Files.readAllBytes(path))
+        }
+    }
+
     @Test
     fun keyLoaderRequiresOwnedPrivateRegularFileAndExactLength() {
         val key = keyFile("transport")
@@ -431,7 +557,14 @@ class SshEffectAuthorityConformanceIntegrationTest : EffectAuthorityAdapterContr
 
     override fun client(fault: String, register: EffectAuthorityRegister, wrongKey: Boolean,
                         timeout: Duration): HostEffectAntiRollbackAuthority =
-        SshEffectAntiRollbackAuthority(register, ByteArray(32) { if (wrongKey) 8 else 7 },
+        clientWithTransportKey(if (wrongKey) ROTATED_TRANSPORT_KEY else 7, fault, register, timeout)
+
+    private fun rotatedClient(): HostEffectAntiRollbackAuthority =
+        clientWithTransportKey(ROTATED_TRANSPORT_KEY, "none", register, Duration.ofSeconds(20))
+
+    private fun clientWithTransportKey(key: Byte, fault: String, register: EffectAuthorityRegister,
+                                       timeout: Duration): HostEffectAntiRollbackAuthority =
+        SshEffectAntiRollbackAuthority(register, ByteArray(32) { key },
             listOf(Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp",
                 checkNotNull(System.getProperty("recursivecoder.fork.classpath")),
                 AuthorityProcessFixture::class.java.name, directory.toString(), fault), timeout)

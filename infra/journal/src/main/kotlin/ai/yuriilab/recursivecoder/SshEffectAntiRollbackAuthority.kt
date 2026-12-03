@@ -266,6 +266,15 @@ internal object AuthorityWire {
         return flags[5] == 'a' && flags.count { it == 'a' } == 1
     }
 
+    fun appendOnly(path: Path): Boolean {
+        val process = ProcessBuilder("/usr/bin/lsattr", "-d", "--", path.toString())
+            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        try {
+            val flags = process.inputStream.use { it.bufferedReader().readLine() }
+            return process.waitFor() == 0 && appendOnlyFlags(flags)
+        } finally { process.destroyForcibly() }
+    }
+
     fun identity(r: EffectAuthorityRegister): String = encoder.encodeToString(
         listOf(r.hostId, r.sessionId, r.registerId, r.epoch).joinToString("\n").toByteArray()
     )
@@ -373,15 +382,6 @@ internal class EffectAuthorityService(
         while (buffer.hasRemaining()) channel.write(buffer)
     }
 
-    private fun appendOnly(path: Path): Boolean {
-        val process = ProcessBuilder("/usr/bin/lsattr", "-d", "--", path.toString())
-            .redirectError(ProcessBuilder.Redirect.DISCARD).start()
-        try {
-            val flags = process.inputStream.use { it.bufferedReader().readLine() }
-            return process.waitFor() == 0 && AuthorityWire.appendOnlyFlags(flags)
-        } finally { process.destroyForcibly() }
-    }
-
     private sealed interface Snapshot {
         data class Verified(val roots: List<EffectAuthorityRoot>) : Snapshot
         data class Denied(val status: AuthorityStatus) : Snapshot
@@ -394,7 +394,7 @@ internal class EffectAuthorityService(
         if (files.any { !Files.isRegularFile(it, NOFOLLOW_LINKS) } ||
             Files.isSameFile(primary, mirror) || Files.isSameFile(primary, lock) ||
             Files.isSameFile(mirror, lock)) return unavailable
-        if (requireAppendOnly && files.any { !appendOnly(it) }) return unavailable
+        if (requireAppendOnly && files.any { !AuthorityWire.appendOnly(it) }) return unavailable
         fun read(path: Path): ByteArray? = Files.newInputStream(path, NOFOLLOW_LINKS).use {
             it.readNBytes(AuthorityWire.LIMIT + 1).takeIf { bytes -> bytes.size <= AuthorityWire.LIMIT }
         }
